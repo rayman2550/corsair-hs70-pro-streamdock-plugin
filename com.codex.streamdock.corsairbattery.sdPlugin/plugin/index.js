@@ -1,3 +1,4 @@
+Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
 'use strict';
 
 const HID = require('node-hid');
@@ -36,9 +37,13 @@ let candidateTimer = null;
 let candidateList = [];
 let candidateIndex = -1;
 const lastImages = new Map();
+const renderedImages = new Map();
 let batteryPercent = null;
 let connectionState = 'missing';
 let stopped = false;
+let idleCloseTimer = null;
+let fontLoadTimer = null;
+let systemFonts = null;
 
 function send(event, context, payload = {}) {
   if (socket.readyState !== WebSocket.OPEN) return;
@@ -61,7 +66,24 @@ function loadWindowsFonts() {
     .sort((a, b) => a.localeCompare(b));
 }
 
-const systemFonts = loadWindowsFonts();
+function getSystemFonts() {
+  if (systemFonts) return systemFonts;
+  systemFonts = loadWindowsFonts();
+  return systemFonts;
+}
+
+function deferCustomFontRegistration(settings) {
+  if (settings.fontFamily.toLowerCase() === 'segoe ui' || systemFonts || fontLoadTimer) return;
+  // Let Stream Dock receive and paint the first key image before the synchronous
+  // Windows font scan. Re-render afterward so custom fonts remain accurate.
+  fontLoadTimer = setTimeout(() => {
+    fontLoadTimer = null;
+    if (![...contexts.values()].some((activeSettings) => activeSettings.fontFamily.toLowerCase() !== 'segoe ui')) return;
+    getSystemFonts();
+    renderedImages.clear();
+    for (const [context, activeSettings] of contexts) refresh(context, activeSettings);
+  }, 250);
+}
 
 function normalizeSettings(settings = {}) {
   const modes = ['text', 'battery', 'icons'];
@@ -146,16 +168,28 @@ function renderBatteryImage(percent, rawSettings, currentConnectionState) {
 
 function sendFontsToInspector(context) {
   if (!context || socket.readyState !== WebSocket.OPEN) return;
+  const fonts = getSystemFonts();
   socket.send(JSON.stringify({
     event: 'sendToPropertyInspector',
     action: ACTION_UUID,
     context,
-    payload: { command: 'fontFamilies', fonts: systemFonts }
+    payload: { command: 'fontFamilies', fonts }
   }));
 }
 
 function refresh(context, settings) {
-  const image = renderBatteryImage(batteryPercent, settings, connectionState);
+  const normalizedSettings = normalizeSettings(settings);
+  const cacheKey = JSON.stringify([batteryPercent, connectionState, normalizedSettings]);
+  let image = renderedImages.get(cacheKey);
+  if (image) {
+    // Keep frequently reused scene images hot, and bound memory if settings change often.
+    renderedImages.delete(cacheKey);
+    renderedImages.set(cacheKey, image);
+  } else {
+    image = renderBatteryImage(batteryPercent, normalizedSettings, connectionState);
+    renderedImages.set(cacheKey, image);
+    if (renderedImages.size > 48) renderedImages.delete(renderedImages.keys().next().value);
+  }
   if (image !== lastImages.get(context)) {
     send('setImage', context, { image, target: 0 });
     lastImages.set(context, image);
@@ -258,6 +292,8 @@ function onHidError(error) {
 }
 
 function startRetry() {
+  if (idleCloseTimer) clearTimeout(idleCloseTimer);
+  idleCloseTimer = null;
   if (retryTimer) return;
   retryTimer = setInterval(findDevice, RETRY_MS);
   findDevice();
@@ -267,7 +303,14 @@ function stopRetryIfIdle() {
   if (contexts.size !== 0) return;
   if (retryTimer) clearInterval(retryTimer);
   retryTimer = null;
-  closeHid();
+  // Stream Dock tears down one scene's action contexts before creating the next
+  // scene's contexts. Keep the HID handle briefly so scene/page changes don't
+  // force a full receiver reconnect.
+  if (idleCloseTimer) clearTimeout(idleCloseTimer);
+  idleCloseTimer = setTimeout(() => {
+    idleCloseTimer = null;
+    if (contexts.size === 0) closeHid();
+  }, 3000);
 }
 
 socket.on('open', () => {
@@ -278,8 +321,10 @@ socket.on('message', (buffer) => {
   let message;
   try { message = JSON.parse(buffer.toString()); } catch (_) { return; }
   if (message.event === 'willAppear') {
-    contexts.set(message.context, normalizeSettings(message.payload && message.payload.settings));
-    refresh(message.context, contexts.get(message.context));
+    const settings = normalizeSettings(message.payload && message.payload.settings);
+    contexts.set(message.context, settings);
+    refresh(message.context, settings);
+    deferCustomFontRegistration(settings);
     startRetry();
   } else if (message.event === 'willDisappear') {
     contexts.delete(message.context);
@@ -288,8 +333,8 @@ socket.on('message', (buffer) => {
   } else if (message.event === 'didReceiveSettings' && contexts.has(message.context)) {
     const settings = normalizeSettings(message.payload && message.payload.settings);
     contexts.set(message.context, settings);
-    lastImages.delete(message.context);
     refresh(message.context, settings);
+    deferCustomFontRegistration(settings);
   } else if (message.event === 'sendToPlugin' && message.payload) {
     if (message.payload.command === 'requestFontFamilies') {
       sendFontsToInspector(message.payload.actionContext);
@@ -298,8 +343,8 @@ socket.on('message', (buffer) => {
       if (!contexts.has(context)) return;
       const settings = normalizeSettings(message.payload.settings);
       contexts.set(context, settings);
-      lastImages.delete(context);
       refresh(context, settings);
+      deferCustomFontRegistration(settings);
     }
   }
 });
@@ -311,9 +356,14 @@ function shutdown() {
   if (stopped) return;
   stopped = true;
   if (retryTimer) clearInterval(retryTimer);
+  if (idleCloseTimer) clearTimeout(idleCloseTimer);
+  if (fontLoadTimer) clearTimeout(fontLoadTimer);
+  fontLoadTimer = null;
+  idleCloseTimer = null;
   closeHid();
 }
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 process.on('exit', shutdown);
+
