@@ -1,6 +1,7 @@
+Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
 {
   "name": "streamdock-corsair-headset-battery",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "StreamDock plugin for Corsair HS70 Pro Wireless battery level",
   "main": "index.js",
@@ -13,3 +14,4 @@
     "@napi-rs/canvas-win32-x64-msvc": "1.2.0"
   }
 }
+
