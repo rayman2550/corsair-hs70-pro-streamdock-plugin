@@ -1,3 +1,4 @@
+Attempting to perform the InitializeDefaultDrives operation on the 'FileSystem' provider failed.
 {
   "Actions": [
     {
@@ -31,5 +32,6 @@
   "SDKVersion": 1,
   "Software": { "MinimumVersion": "3.10.188.226" },
   "URL": "https://github.com/SaifAqqad/corsair_battery_level",
-  "Version": "1.4.0"
+  "Version": "1.4.1"
 }
+
